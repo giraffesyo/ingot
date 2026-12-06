@@ -28,9 +28,10 @@ type ctcBeam struct {
 
 // ctcBeamDecode decodes [T,C] probabilities (blank = class 0) with beam width
 // w (≥ 2; callers route w ≤ 1 to greedy), expanding only characters whose
-// frame probability is ≥ charMin. Returns the label and its probability
+// frame probability is ≥ charMin and, when allow is non-nil, only classes c
+// with allow[c] (see charsetMask). Returns the label and its probability
 // summed over the alignments the beam kept (exact when nothing was pruned).
-func ctcBeamDecode(p []float32, T, C, w int, charMin float64) ([]int32, float64) {
+func ctcBeamDecode(p []float32, T, C, w int, charMin float64, allow []bool) ([]int32, float64) {
 	beams := []ctcBeam{{prefix: nil, pb: 1, pnb: 0}}
 	next := make(map[string]*ctcBeam, 4*w)
 	var cands []int32
@@ -58,7 +59,7 @@ func ctcBeamDecode(p []float32, T, C, w int, charMin float64) ([]int32, float64)
 		cands, candP = cands[:0], candP[:0]
 		for c := 1; c < C; c++ {
 			v := float64(row[c])
-			if v < charMin || v == 0 {
+			if v < charMin || v == 0 || !allowed(allow, c) {
 				continue
 			}
 			// Insertion into a short sorted list (descending).
@@ -150,8 +151,8 @@ func lessPrefix(a, b []int32) bool {
 // dictionary. Confidence is the label probability's geometric mean per
 // character (a probability in [0,1] on the same scale as the greedy path's
 // mean max-probability; equal for a one-hot posterior).
-func (r *Recognizer) beamDecode(p []float32, T, C int) (string, float64) {
-	label, prob := ctcBeamDecode(p, T, C, r.BeamWidth, beamCharMin)
+func (r *Recognizer) beamDecode(p []float32, T, C int, allow []bool) (string, float64) {
+	label, prob := ctcBeamDecode(p, T, C, r.BeamWidth, beamCharMin, allow)
 	var sb strings.Builder
 	for _, c := range label {
 		if int(c) < len(r.dict) {
