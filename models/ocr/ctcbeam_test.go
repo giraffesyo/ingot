@@ -66,7 +66,7 @@ func greedyLabel(p []float32, T, C int) []int32 {
 // alignments a-, -a, aa) carries more mass than the empty label.
 func TestCTCBeamBeatsGreedy(t *testing.T) {
 	p := []float32{0.6, 0.4, 0.6, 0.4}
-	label, prob := ctcBeamDecode(p, 2, 2, 4, beamCharMin)
+	label, prob := ctcBeamDecode(p, 2, 2, 4, beamCharMin, nil)
 	if len(label) != 1 || label[0] != 1 {
 		t.Fatalf("beam label %v, want [1]", label)
 	}
@@ -119,14 +119,14 @@ func TestCTCBeamOracle(t *testing.T) {
 				bestP, bestLabel = pr, l
 			}
 		}
-		got, gotP := ctcBeamDecode(p, T, C, 64, 0)
+		got, gotP := ctcBeamDecode(p, T, C, 64, 0, nil)
 		if math.Abs(gotP-ctcLabelProb(p, T, C, got)) > 1e-9 {
 			t.Fatalf("trial %d: beam prob %v ≠ oracle prob %v for %v", trial, gotP, ctcLabelProb(p, T, C, got), got)
 		}
 		if math.Abs(gotP-bestP) > 1e-9 {
 			t.Fatalf("trial %d: beam picked %v (%v), oracle %v (%v)", trial, got, gotP, bestLabel, bestP)
 		}
-		narrow, narrowP := ctcBeamDecode(p, T, C, 2, 0)
+		narrow, narrowP := ctcBeamDecode(p, T, C, 2, 0, nil)
 		if np := ctcLabelProb(p, T, C, narrow); narrowP > np+1e-9 || narrowP <= 0 {
 			t.Fatalf("trial %d: width-2 beam reports %v for %v, exact %v", trial, narrowP, narrow, np)
 		}
@@ -142,7 +142,7 @@ func TestCTCBeamWideAlphabet(t *testing.T) {
 		p[t*C+7] = 0.9
 		p[t*C+9] = 0.05
 	}
-	label, _ := ctcBeamDecode(p, T, C, 8, beamCharMin)
+	label, _ := ctcBeamDecode(p, T, C, 8, beamCharMin, nil)
 	if len(label) != 1 || label[0] != 7 {
 		t.Fatalf("label %v, want [7]", label)
 	}
@@ -173,7 +173,29 @@ func BenchmarkCTCDecode(b *testing.B) {
 	}
 	b.Run("greedy", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			r.ctcDecode(p, T, C)
+			r.ctcDecode(p, T, C, nil)
+		}
+	})
+	// Restricted decoding: the mask build RecognizeBatchCharset pays per call
+	// (one pass over the 6625-entry dictionary for a 10-character charset; the
+	// dictionary repeats a-z, so the mask itself is wide), and greedy decoding
+	// under a mask that admits exactly 10 classes, as a digit field would.
+	b.Run("charsetMask", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := charsetMask(r.dict, "abcdefghij"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	allow := make([]bool, C)
+	for c := 1; c <= 10; c++ {
+		allow[c] = true
+	}
+	b.Run("greedy/charset=10", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			r.ctcDecode(p, T, C, allow)
 		}
 	})
 	for _, w := range []int{4, 16} {
@@ -181,7 +203,7 @@ func BenchmarkCTCDecode(b *testing.B) {
 			r.BeamWidth = w
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				r.beamDecode(p, T, C)
+				r.beamDecode(p, T, C, nil)
 			}
 		})
 	}

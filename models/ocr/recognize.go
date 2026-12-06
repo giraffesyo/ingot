@@ -2,6 +2,7 @@ package ocr
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/giraffesyo/ingot/graph"
 	"github.com/giraffesyo/ingot/onnx"
@@ -151,6 +153,71 @@ func (r *Recognizer) Recognize(img image.Image, box Box) (string, float64, error
 // widest crop in the batch. Callers get the best throughput by grouping boxes
 // of similar width (see Pipeline).
 func (r *Recognizer) RecognizeBatch(img image.Image, boxes []Box) ([]string, []float64, error) {
+	return r.recognizeBatch(img, boxes, nil)
+}
+
+// RecognizeBatchCharset is RecognizeBatch with decoding restricted to the
+// characters of chars: a class whose dictionary entry is not one of them is
+// never emitted (CTC blank always remains). It is meant for fields of known
+// form — digits only, a date, an identifier — where the model's best class
+// can be a look-alike outside that alphabet ("O" for "0", "l" for "1"); greedy
+// and beam decoding are restricted alike. chars selects a subset of the
+// recognizer's dictionary; it is not a model alphabet like Parseq's charset.
+//
+// Confidences come from the posterior as the model produced it, not
+// renormalised over chars: greedy reports the mean probability of the emitted
+// characters, beam search the label's probability under the unrestricted
+// posterior. A character the model ranked below an excluded look-alike keeps
+// its low probability, so the restriction changes which label is read but
+// never makes it look more certain.
+//
+// chars must be non-empty and contain only characters of the dictionary;
+// anything else is an error rather than a silently empty field. The space
+// class is a class like any other: a charset without " " cannot emit word
+// gaps, so "12 34" reads "1234". Building the class mask is one pass over the dictionary per call.
+func (r *Recognizer) RecognizeBatchCharset(img image.Image, boxes []Box, chars string) ([]string, []float64, error) {
+	allow, err := charsetMask(r.dict, chars)
+	if err != nil {
+		return nil, nil, err
+	}
+	return r.recognizeBatch(img, boxes, allow)
+}
+
+// charsetMask marks the dictionary classes whose entry is a single character
+// of chars (index 0, CTC blank, is never marked: decoding always keeps it).
+func charsetMask(dict []string, chars string) ([]bool, error) {
+	if chars == "" {
+		return nil, errors.New("recognizer: empty charset")
+	}
+	allow := make([]bool, len(dict))
+	found := make(map[rune]bool, len(chars))
+	for i := 1; i < len(dict); i++ {
+		c, n := utf8.DecodeRuneInString(dict[i])
+		if n == 0 || n != len(dict[i]) || !strings.ContainsRune(chars, c) {
+			continue
+		}
+		allow[i], found[c] = true, true
+	}
+	var missing []rune
+	for _, c := range chars {
+		if !found[c] && !slices.Contains(missing, c) {
+			missing = append(missing, c)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("recognizer: charset characters %q not in dictionary", string(missing))
+	}
+	return allow, nil
+}
+
+// allowed reports whether class c may be emitted under mask allow (nil allows
+// every class; classes beyond the mask, which have no dictionary entry, are
+// excluded).
+func allowed(allow []bool, c int) bool {
+	return allow == nil || c < len(allow) && allow[c]
+}
+
+func (r *Recognizer) recognizeBatch(img image.Image, boxes []Box, allow []bool) ([]string, []float64, error) {
 	if len(boxes) == 0 {
 		return nil, nil, nil
 	}
@@ -181,10 +248,10 @@ func (r *Recognizer) RecognizeBatch(img image.Image, boxes []Box) ([]string, []f
 	confs := make([]float64, len(boxes))
 	for i := range boxes {
 		if r.BeamWidth > 1 {
-			texts[i], confs[i] = r.beamDecode(of[i*T*C:(i+1)*T*C], T, C)
+			texts[i], confs[i] = r.beamDecode(of[i*T*C:(i+1)*T*C], T, C, allow)
 			continue
 		}
-		t, c, err := r.ctcDecode(of[i*T*C:(i+1)*T*C], T, C)
+		t, c, err := r.ctcDecode(of[i*T*C:(i+1)*T*C], T, C, allow)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -199,8 +266,9 @@ func (r *Recognizer) RecognizeBatch(img image.Image, boxes []Box) ([]string, []f
 	return texts, confs, nil
 }
 
-// ctcDecode performs greedy CTC decoding over a [1,T,C] probability tensor.
-func (r *Recognizer) ctcDecode(p []float32, T, C int) (string, float64, error) {
+// ctcDecode performs greedy CTC decoding over a [1,T,C] probability tensor,
+// taking each frame's argmax over blank and the classes allow admits.
+func (r *Recognizer) ctcDecode(p []float32, T, C int, allow []bool) (string, float64, error) {
 	var sb strings.Builder
 	prev := -1
 	var conf float64
@@ -209,7 +277,7 @@ func (r *Recognizer) ctcDecode(p []float32, T, C int) (string, float64, error) {
 		row := p[t*C : (t+1)*C]
 		best, bestP := 0, row[0]
 		for c := 1; c < C; c++ {
-			if row[c] > bestP {
+			if row[c] > bestP && allowed(allow, c) {
 				best, bestP = c, row[c]
 			}
 		}

@@ -2129,6 +2129,32 @@ Decode cost per 40×6625 crop: greedy 281 µs, beam-4 268 µs, beam-16
 is itself ~8% of a rec forward — the argmax over 6625 classes is scalar
 Go; a vectorised argmax is a cheap follow-up.
 
+## CTC decode restricted to a charset (2026-12-05)
+
+`Recognizer.RecognizeBatchCharset` decodes with a class mask: greedy takes
+the argmax over blank and the allowed classes, the beam never expands an
+excluded class. Verified against decoding the posterior with excluded classes
+zeroed (greedy and beam) and, for a beam that prunes nothing, against the CTC
+forward oracle on the unrestricted posterior (confidences are not
+renormalised).
+
+Accuracy, PP-OCRv5 latin rec + mobile det, 62 images of one printed form
+(synthetic fills plus rotation, noise, blur, dot-matrix and combined
+degradations; not in the tree), every box recognised unrestricted and
+restricted to `0123456789` (dates `0123456789.`): one-digit field exact 48 →
+56 / 62; 8-digit number found in its line 109 → 119 / 140; three 9-digit
+identifier fields 183 → 183 / 186; dates 75 → 75 / 80. Nothing read worse.
+
+Cost per 40×6625 crop (`BenchmarkCTCDecode`, Apple Silicon): building the
+mask for a 10-character charset 49-59 µs, 4 allocs (one pass over the
+dictionary, paid per `RecognizeBatchCharset` call); greedy under a mask
+admitting 10 classes 92 µs, the same as unrestricted. Side effect on the
+unrestricted path: greedy 87-104 µs on this branch vs 335-362 µs on the
+parent commit, alternated runs, same machine (the 281 µs in the beam-search
+entry above is an earlier measurement of the same benchmark) — the argmax
+loop compiles to a different layout; not investigated further, x86 not
+measured.
+
 ## IIIT5K eval + crop sampling A/B (2026-09-02)
 
 First real-photo recognition benchmark in the tree: IIIT5K-Word test split
